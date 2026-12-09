@@ -43,6 +43,7 @@ enum Act {
     /// Move scene `id` before scene `before` (or to the end), optionally changing its stage.
     Move { id: String, before: Option<String>, stage: Option<String> },
     Add(Option<String>),
+    CopyPrompt(String),
 }
 
 pub struct App {
@@ -60,6 +61,7 @@ pub struct App {
     toast: Option<(String, Instant, bool)>,
     confirm_delete: Option<String>,
     new_stage_name: String,
+    copy_request: Option<String>,
 }
 
 pub fn run() -> eframe::Result {
@@ -205,6 +207,7 @@ impl App {
             toast: None,
             confirm_delete: None,
             new_stage_name: String::new(),
+            copy_request: None,
         };
         if let Some(e) = err {
             app.say(e, true);
@@ -299,6 +302,13 @@ impl App {
         for a in acts {
             match a {
                 Act::Select(id) => self.selected = Some(id),
+                Act::CopyPrompt(id) => {
+                    if let Some(s) = self.project.scene(&id) {
+                        let p = s.prompt.clone();
+                        self.copy_request = Some(p);
+                        self.say("Prompt copied", false);
+                    }
+                }
                 Act::Delete(id) => self.confirm_delete = Some(id),
                 Act::Add(stage) => {
                     let mut s = self.project.blank_scene();
@@ -384,9 +394,6 @@ impl App {
                         self.open_path(p);
                     }
                 }
-                let total = self.project.total_seconds();
-                let over = total > TARGET_SECONDS;
-                ui.label(RichText::new(format!("{:.0} / {:.0} s", total, TARGET_SECONDS)).color(if over { DANGER } else { DIM }).monospace());
                 ui.label(RichText::new(format!("{} scenes", self.project.scenes.len())).color(DIM));
             });
         });
@@ -482,27 +489,179 @@ impl App {
         }
     }
 
+    /// Full storyboard card: every field visible, like the original app.
+    fn scene_card(&mut self, ui: &mut egui::Ui, s: &Scene, idx: usize, w: f32, acts: &mut Vec<Act>) {
+        let ctx = ui.ctx().clone();
+        let fh = (w * 9.0 / 16.0).round();
+        let body_h = 8.0 + 18.0 + 4.0 + 42.0 + 6.0 + 20.0 + 6.0 + 45.0 + 6.0 + 24.0 + 8.0;
+        let sel = self.selected.as_deref() == Some(&s.id);
+        let tex = self.texture(&ctx, s);
+        let stage = self.project.stage(&s.status).clone();
+        let semibold = egui::FontFamily::Name("semibold".into());
+        let resp = ui.dnd_drag_source(egui::Id::new(("card", &s.id)), s.id.clone(), |ui| {
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(w, fh + body_h), egui::Sense::hover());
+            let p = ui.painter_at(rect);
+            p.rect_filled(rect, 0.0, PANEL);
+            let frame = egui::Rect::from_min_size(rect.min, Vec2::new(w, fh));
+            p.rect_filled(frame, 0.0, INSET);
+            if let Some(t) = tex {
+                p.image(t, frame, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+            } else {
+                p.text(frame.center(), egui::Align2::CENTER_CENTER, "No frame", egui::FontId::proportional(11.0), FAINT);
+            }
+            // overlay badges
+            let badge = |text: String, pos: egui::Pos2, anchor: egui::Align2, color: Color32, dot: Option<Color32>| {
+                let g = p.layout_no_wrap(text, egui::FontId::new(10.5, semibold.clone()), color);
+                let pad = Vec2::new(6.0, 3.0);
+                let dot_w = if dot.is_some() { 12.0 } else { 0.0 };
+                let size = g.size() + pad * 2.0 + Vec2::new(dot_w, 0.0);
+                let r = anchor.anchor_size(pos, size);
+                p.rect_filled(r, 2.0, Color32::from_black_alpha(170));
+                if let Some(c) = dot {
+                    p.circle_filled(egui::pos2(r.left() + pad.x + 3.5, r.center().y), 3.5, c);
+                }
+                p.galley(egui::pos2(r.left() + pad.x + dot_w, r.top() + pad.y), g, color);
+            };
+            badge(format!("#{}", idx + 1), frame.left_top() + Vec2::splat(6.0), egui::Align2::LEFT_TOP, Color32::WHITE, None);
+            if s.dur > 0.0 {
+                badge(format!("{}s", s.dur), frame.right_top() + Vec2::new(-6.0, 6.0), egui::Align2::RIGHT_TOP, Color32::WHITE, None);
+            }
+            badge(stage.label.clone(), frame.left_bottom() + Vec2::new(6.0, -6.0), egui::Align2::LEFT_BOTTOM, Color32::WHITE, Some(hex(&stage.color)));
+            if !s.style.is_empty() {
+                badge(s.style.clone(), frame.right_bottom() + Vec2::new(-6.0, -6.0), egui::Align2::RIGHT_BOTTOM, Color32::WHITE, None);
+            }
+            // body
+            let x = rect.left() + 10.0;
+            let iw = w - 20.0;
+            let mut y = frame.bottom() + 8.0;
+            let wrap = |text: &str, font: egui::FontId, color: Color32, rows: usize| {
+                let mut job = egui::text::LayoutJob::simple(text.to_string(), font, color, iw);
+                job.wrap.max_rows = rows;
+                job.wrap.break_anywhere = false;
+                job.wrap.overflow_character = Some('…');
+                p.layout_job(job)
+            };
+            let title = if s.title.is_empty() { "Untitled" } else { &s.title };
+            p.galley(egui::pos2(x, y), wrap(title, egui::FontId::new(12.5, semibold.clone()), TAB_ACTIVE, 1), TAB_ACTIVE);
+            y += 22.0;
+            p.galley(egui::pos2(x, y), wrap(&s.desc, egui::FontId::proportional(11.0), DIM, 3), DIM);
+            y += 48.0;
+            // chips: camera angle, movement, characters
+            let mut cx = x;
+            for (txt, tip) in [(s.angle.split(" - ").next().unwrap_or(""), "angle"), (s.movement.as_str(), "move"), (s.character.as_str(), "cast")] {
+                if txt.is_empty() {
+                    continue;
+                }
+                let _ = tip;
+                let g = p.layout_no_wrap(txt.to_string(), egui::FontId::proportional(10.5), DIM);
+                let cw = g.size().x + 12.0;
+                if cx + cw > x + iw {
+                    break;
+                }
+                let r = egui::Rect::from_min_size(egui::pos2(cx, y), Vec2::new(cw, 18.0));
+                p.rect_stroke(r, 2.0, Stroke::new(1.0, FIELD_BORDER), egui::StrokeKind::Inside);
+                p.galley(egui::pos2(cx + 6.0, y + 2.5), g, DIM);
+                cx += cw + 4.0;
+            }
+            y += 26.0;
+            // audio rows
+            for (label, txt) in [("MUS", &s.music), ("VO", &s.vo), ("SFX", &s.sfx)] {
+                p.text(egui::pos2(x, y + 7.0), egui::Align2::LEFT_CENTER, label, egui::FontId::monospace(9.5), FAINT);
+                if txt.is_empty() {
+                    p.text(egui::pos2(x + 30.0, y + 7.0), egui::Align2::LEFT_CENTER, "None", egui::FontId::proportional(10.5), Color32::from_rgb(0x5c, 0x5c, 0x5c));
+                } else {
+                    let mut job = egui::text::LayoutJob::simple(txt.to_string(), egui::FontId::proportional(10.5), TEXT, iw - 30.0);
+                    job.wrap.max_rows = 1;
+                    job.wrap.overflow_character = Some('…');
+                    p.galley(egui::pos2(x + 30.0, y + 1.0), p.layout_job(job), TEXT);
+                }
+                y += 15.0;
+            }
+            y += 6.0;
+            // footer: copy prompt
+            if !s.prompt.is_empty() {
+                let br = egui::Rect::from_min_size(egui::pos2(x, y), Vec2::new(iw, 22.0));
+                let r = ui.interact(br, egui::Id::new(("copy", &s.id)), egui::Sense::click());
+                p.rect_filled(br, 4.0, if r.hovered() { BTN_HOVER } else { BTN_BG });
+                p.rect_stroke(br, 4.0, Stroke::new(1.0, BTN_BORDER), egui::StrokeKind::Inside);
+                p.text(br.center(), egui::Align2::CENTER_CENTER, "Copy Prompt", egui::FontId::new(11.0, semibold.clone()), Color32::from_rgb(0xe6, 0xe6, 0xe6));
+                if r.clicked() {
+                    acts.push(Act::CopyPrompt(s.id.clone()));
+                }
+            }
+            p.rect_stroke(rect, 0.0, Stroke::new(1.0, if sel { ACCENT } else { FIELD_BORDER }), egui::StrokeKind::Inside);
+        });
+        let r = resp.response;
+        if r.clicked() || r.dragged() {
+            acts.push(Act::Select(s.id.clone()));
+        }
+        r.context_menu(|ui| {
+            if ui.button("Copy Prompt").clicked() {
+                acts.push(Act::CopyPrompt(s.id.clone()));
+                ui.close();
+            }
+            if ui.button("Delete Scene").clicked() {
+                acts.push(Act::Delete(s.id.clone()));
+                ui.close();
+            }
+        });
+        if let Some(payload) = r.dnd_release_payload::<String>() {
+            acts.push(Act::Move { id: (*payload).clone(), before: Some(s.id.clone()), stage: None });
+        }
+        if r.dnd_hover_payload::<String>().is_some() {
+            let rr = r.rect;
+            ui.painter().line_segment([rr.left_top() + Vec2::new(-4.0, 0.0), rr.left_bottom() + Vec2::new(-4.0, 0.0)], Stroke::new(2.0, ACCENT));
+        }
+    }
+
+    fn stats_strip(&self, ui: &mut egui::Ui) {
+        let total = self.project.total_seconds();
+        let frac = (total / TARGET_SECONDS).clamp(0.0, 1.0);
+        let over = total > TARGET_SECONDS;
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), egui::Sense::hover());
+        let p = ui.painter_at(rect);
+        p.rect_filled(rect, 0.0, PANEL);
+        p.line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(1.0, Color32::from_rgb(0x16, 0x16, 0x16)));
+        p.text(rect.left_center() + Vec2::new(10.0, 0.0), egui::Align2::LEFT_CENTER, "Runtime", egui::FontId::proportional(11.0), DIM);
+        let bar = egui::Rect::from_min_size(egui::pos2(rect.left() + 62.0, rect.center().y - 1.0), Vec2::new(140.0, 2.0));
+        p.rect_filled(bar, 0.0, FIELD_BORDER);
+        p.rect_filled(egui::Rect::from_min_size(bar.min, Vec2::new(bar.width() * frac, 2.0)), 0.0, if over { DANGER } else { ACCENT });
+        p.text(egui::pos2(bar.right() + 8.0, rect.center().y), egui::Align2::LEFT_CENTER, format!("{:.0} / {:.0} s", total, TARGET_SECONDS), egui::FontId::monospace(11.0), if over { DANGER } else { HOT });
+        let mut x = bar.right() + 110.0;
+        for st in &self.project.statuses {
+            let n = self.project.scenes.iter().filter(|s| s.status == st.id).count();
+            p.circle_filled(egui::pos2(x, rect.center().y), 3.5, hex(&st.color));
+            let g = p.layout_no_wrap(format!("{} {}", st.label, n), egui::FontId::proportional(11.0), DIM);
+            let w = g.size().x;
+            p.galley(egui::pos2(x + 8.0, rect.center().y - g.size().y / 2.0), g, DIM);
+            x += w + 28.0;
+            if x > rect.right() - 20.0 {
+                break;
+            }
+        }
+    }
+
     fn storyboard(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
         let scenes: Vec<Scene> = self.project.scenes.iter().cloned().collect();
         let filter = self.filter.clone();
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             let avail = ui.available_width() - 16.0;
-            let cols = ((avail / 250.0).floor() as usize).max(1);
-            let w = (avail / cols as f32 - 10.0).floor();
+            let cols = ((avail / 300.0).floor() as usize).max(1);
+            let w = ((avail - 12.0 * (cols as f32 - 1.0)) / cols as f32).floor();
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(10.0, 14.0);
+                ui.spacing_mut().item_spacing = Vec2::new(12.0, 12.0);
                 for (i, s) in scenes.iter().enumerate() {
                     if !filter.matches(s) {
                         continue;
                     }
                     ui.vertical(|ui| {
                         ui.set_width(w);
-                        self.card(ui, s, i, w, acts, true);
+                        self.scene_card(ui, s, i, w, acts);
                     });
                 }
                 ui.vertical(|ui| {
-                    if ui.add_sized([w, w * 9.0 / 16.0], egui::Button::new(RichText::new("Add Scene").color(DIM))).clicked() {
+                    if ui.add_sized([w, 44.0], egui::Button::new(RichText::new("Add Scene").color(DIM))).clicked() {
                         acts.push(Act::Add(None));
                     }
                 });
@@ -788,6 +947,7 @@ impl eframe::App for App {
                 .show(ui, |ui| self.inspector(ui));
             egui::CentralPanel::default().frame(egui::Frame::new().fill(PANEL)).show(ui, |ui| {
                 self.tab_strip(ui);
+                self.stats_strip(ui);
                 egui::Frame::new().fill(INSET).show(ui, |ui| {
                     ui.set_min_size(ui.available_size());
                     let bg = ui.interact(ui.max_rect(), egui::Id::new("canvas-bg"), egui::Sense::click());
@@ -817,6 +977,9 @@ impl eframe::App for App {
             });
         });
         self.apply(acts);
+        if let Some(txt) = self.copy_request.take() {
+            ctx.copy_text(txt);
+        }
 
         if self.show_mcp {
             self.mcp_window(&ctx);
