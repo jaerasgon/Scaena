@@ -1,6 +1,12 @@
 # Scaena
 
-Shot list and storyboard tracker for films. Native Rust app (egui) with a built-in MCP server, so Claude can read and edit your shot list while you watch.
+Shot list and storyboard tracker for films. Native Rust app (egui) with a built-in MCP server.
+
+![Storyboard](docs/storyboard.png)
+
+![Kanban](docs/kanban.png)
+
+![Table](docs/table.png)
 
 - Views: Storyboard, Kanban, Table. Drag to reorder or change stage.
 - Per scene: title, characters, action, camera angle, movement, duration, VO, music, SFX, style, stage, generation prompt, frame image.
