@@ -1,0 +1,20 @@
+[package]
+name = "scaena"
+version = "0.1.0"
+edition = "2021"
+description = "Shot list and storyboard tracker for films, with a built-in MCP server for Claude and other AI clients"
+license = "MIT"
+
+[dependencies]
+eframe = "0.36"
+egui = "0.36"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+rfd = "0.17"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+dirs = "6"
+
+[profile.release]
+lto = "thin"
+opt-level = 3
